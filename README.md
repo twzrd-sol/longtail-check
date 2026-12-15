@@ -164,7 +164,7 @@ receipt signing/verification — was written for this submission.
 
 ![ALLOW — BONK, $100](screenshots/allow-bonk.png)
 ![DENY — newest Solana pool](screenshots/deny-new-pool.png)
-![CANNOT_TELL — unknown mint](screenshots/cannot-tell.png)
+![Agent MCP call + offline receipt verification](screenshots/agent-mcp.png)
 
 ## Limits, stated plainly
 
