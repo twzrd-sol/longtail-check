@@ -1,0 +1,1 @@
+{"description":"Long-tail pre-trade evidence check for agents on Solana, powered by CoinGecko onchain data. ALLOW / DENY / CANNOT_TELL with a signed receipt.","engines":{"node":">=20"},"license":"MIT","name":"longtail-check","scripts":{"start":"node server.mjs"},"type":"module","version":"0.1.0"}
