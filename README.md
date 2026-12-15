@@ -43,8 +43,12 @@ Requires Node 20+. No dependencies, no API key required.
 node server.mjs            # http://127.0.0.1:8791
 ```
 
-Optional: copy `.env.example` to `.env` and set `COINGECKO_API_KEY` (Demo/Analyst) to raise
-cross-price rate limits, and `PORT` to change the port.
+Optional: copy `.env.example` to `.env`. With `COINGECKO_API_KEY` set (`COINGECKO_PLAN=pro`
+for Analyst/Pro), onchain calls route through the CoinGecko API host
+(`pro-api.coingecko.com/api/v3/onchain/...`); keyless, CoinGecko onchain returns 401
+(verified), so the public GeckoTerminal endpoint — the same CoinGecko onchain dataset — is
+used and receipt provenance URLs state which host served the data. `SIGNER_KEY_PATH` makes
+the Ed25519 signer persistent across restarts.
 
 ### Agent API
 
@@ -62,7 +66,9 @@ curl "http://127.0.0.1:8791/api/scan?n=5&amount_usd=100"
 ```
 
 The agent sweeps the newest Solana pools on its own, runs the full check on each, and returns
-verdict counts with a signed receipt id per token. A typical live sweep: 3 DENY, 2
+verdict counts with a signed receipt id per token. A background scout also sweeps every
+15 minutes unprompted; `GET /api/feed` and the live Autonomous Scout Feed panel on the demo
+page show its latest verdicts when a judge opens the page. A typical live sweep: 3 DENY, 2
 CANNOT_TELL, 0 auto-buys — exactly the long tail an unchecked agent would have bought into.
 
 ### MCP

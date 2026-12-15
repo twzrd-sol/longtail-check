@@ -8,9 +8,29 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 
 const PORT = process.env.PORT || 8791;
-const GT = 'https://api.geckoterminal.com/api/v2'; // CoinGecko onchain (GeckoTerminal)
+// With COINGECKO_API_KEY set, onchain calls route through the CoinGecko API host
+// (pro-api + x-cg-pro-api-key for Analyst/Pro, api + x-cg-demo-api-key for Demo).
+// Keyless, CoinGecko onchain returns 401 (verified 2026-12-15), so the public
+// GeckoTerminal endpoint — the same CoinGecko onchain dataset — is the fallback,
+// and receipt provenance URLs state which host actually served the data.
+const CG_KEY = process.env.COINGECKO_API_KEY || '';
+const CG_PRO = process.env.COINGECKO_PLAN === 'pro';
+const GT = CG_KEY
+  ? (CG_PRO ? 'https://pro-api.coingecko.com/api/v3' : 'https://api.coingecko.com/api/v3')
+  : 'https://api.geckoterminal.com/api/v2';
 const CG = 'https://api.coingecko.com/api/v3';
-const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+import fs from 'node:fs';
+// Persistent signer: SIGNER_KEY_PATH (PEM, created 0600 if absent) so receipts keep
+// verifying across restarts through judging. Ephemeral only when no path is set.
+let privateKey, publicKey;
+const keyPath = process.env.SIGNER_KEY_PATH;
+if (keyPath && fs.existsSync(keyPath)) {
+  privateKey = crypto.createPrivateKey(fs.readFileSync(keyPath, 'utf8'));
+  publicKey = crypto.createPublicKey(privateKey);
+} else {
+  ({ publicKey, privateKey } = crypto.generateKeyPairSync('ed25519'));
+  if (keyPath) fs.writeFileSync(keyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+}
 const PUBKEY_PEM = publicKey.export({ type: 'spki', format: 'pem' });
 
 const num = (v) => (v === null || v === undefined || v === '' ? null : Number(v));
@@ -19,9 +39,9 @@ const canonical = (o) => JSON.stringify(o, Object.keys(o).sort());
 const cache = new Map(); // url -> {at, data}; 60s, respects public rate limits
 async function fetchJson(url) {
   const hit = cache.get(url);
-  if (hit && Date.now() - hit.at < 60000) return hit.data;
+  if (hit && Date.now() - hit.at < 300000) return hit.data; // 5-min cache respects public rate limits
   const headers = { Accept: 'application/json', 'User-Agent': 'twzrd-longtail-check/0.1' };
-  if (process.env.COINGECKO_API_KEY && url.startsWith(CG)) headers['x-cg-demo-api-key'] = process.env.COINGECKO_API_KEY;
+  if (CG_KEY && (url.startsWith(CG) || url.includes('coingecko.com'))) headers[CG_PRO ? 'x-cg-pro-api-key' : 'x-cg-demo-api-key'] = CG_KEY;
   for (let attempt = 0; attempt < 3; attempt++) {
     const r = await fetch(url, { headers, signal: AbortSignal.timeout(20000) });
     if (r.status === 429 && attempt < 2) { await new Promise(s => setTimeout(s, 1500 * (attempt + 1))); continue; }
@@ -57,6 +77,13 @@ export function evaluate({ token, pool, info, solana, crossPriceUsd, amountUsd, 
   else if (reserve < 50000) add('exit_liquidity_usd', 'warn', Math.round(reserve), 'warn if total reserve < $50,000');
   else add('exit_liquidity_usd', 'pass', Math.round(reserve), 'total reserve >= $50,000');
 
+  const topPoolReserve = num(pool.reserve_in_usd);
+  if (topPoolReserve !== null) {
+    const quoteSide = Math.round(topPoolReserve / 2);
+    if (quoteSide < 2500) add('top_pool_quote_side_usd_est', 'deny', quoteSide, 'deny if estimated quote-side (SOL/USDC) liquidity in top pool < $2,500 (half of pool reserve)');
+    else if (quoteSide < 25000) add('top_pool_quote_side_usd_est', 'warn', quoteSide, 'warn if estimated quote-side liquidity in top pool < $25,000');
+    else add('top_pool_quote_side_usd_est', 'pass', quoteSide, 'estimated quote-side liquidity in top pool >= $25,000');
+  }
   if (amount !== null && reserve) {
     const pct = (amount / reserve) * 100;
     if (pct > 10) add('amount_vs_reserve_pct', 'deny', +pct.toFixed(2), 'deny if intended buy > 10% of total reserve');
@@ -169,12 +196,12 @@ export async function checkToken(mint, amountUsd) {
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(mint || '')) throw new Error('invalid Solana mint address');
   let token = null, pool = null, info = null, solana = null, crossPriceUsd = null, upstreamError = null;
   try {
-    const d = await fetchJson(`${GT}/networks/solana/tokens/${mint}?include=top_pools`);
+    const d = await fetchJson(`${GT}${CG_KEY ? '/onchain' : ''}/networks/solana/tokens/${mint}?include=top_pools`);
     token = d.data?.attributes ?? null;
     pool = d.included?.[0]?.attributes ?? null;
   } catch (e) { upstreamError = String(e.message || e); }
   try {
-    const i = await fetchJson(`${GT}/networks/solana/tokens/${mint}/info`);
+    const i = await fetchJson(`${GT}${CG_KEY ? '/onchain' : ''}/networks/solana/tokens/${mint}/info`);
     info = i.data?.attributes ?? null;
   } catch { /* safety evidence fail-soft; recorded unknown */ }
   try { solana = await solanaMint(mint); } catch { /* recorded unknown below */ }
@@ -191,12 +218,12 @@ export async function checkToken(mint, amountUsd) {
     token: token ? { name: token.name, symbol: token.symbol, price_usd: token.price_usd, coingecko_coin_id: token.coingecko_coin_id ?? null } : null,
     top_pool: pool ? { name: pool.name, address: pool.address, created_at: pool.pool_created_at } : null,
     sources: [
-      `${GT}/networks/solana/tokens/${mint}?include=top_pools`,
-      `${GT}/networks/solana/tokens/${mint}/info`,
+      `${GT}${CG_KEY ? '/onchain' : ''}/networks/solana/tokens/${mint}?include=top_pools`,
+      `${GT}${CG_KEY ? '/onchain' : ''}/networks/solana/tokens/${mint}/info`,
       token?.coingecko_coin_id ? `${CG}/simple/price?ids=${token.coingecko_coin_id}&vs_currencies=usd` : null,
     ].filter(Boolean),
     solana_rpc: solana,
-    limitations: ['point_in_time_pool_snapshot', 'does_not_execute_or_lock_a_quote', 'public_data_endpoints_are_rate_limited', 'allow_means_no_rule_fired_not_safe_or_profitable'],
+    limitations: ['point_in_time_pool_snapshot', 'does_not_execute_or_lock_a_quote', 'public_data_endpoints_are_rate_limited', 'allow_means_no_rule_fired_not_safe_or_profitable', 'holder_top10_includes_cex_and_treasury_wallets', 'quote_side_liquidity_is_an_estimate_half_of_pool_reserve'],
     attribution: 'Data by CoinGecko API (onchain via GeckoTerminal)',
     observed_at: new Date().toISOString(),
     authorizes_spend: false,
@@ -225,7 +252,7 @@ a{color:#7dd3fc} footer{color:#9fb0c0;font-size:13px;margin:28px 0}</style></hea
 <p class=sub>Before an agent buys a long-tail Solana token, it checks the evidence: exit liquidity, pool age,
 volume, trader breadth, price move, FDV overhang, and a CoinGecko cross-price. Deterministic rules.
 Verdict: <b class=ALLOW>ALLOW</b> / <b class=DENY>DENY</b> / <b class=CANNOT_TELL>CANNOT_TELL</b> — with a signed receipt.
-It never authorizes spend. <b>The verdict and rules are ours, computed from CoinGecko data — they are not CoinGecko fields or advice.</b></p>
+It never authorizes spend. <b>Verdicts (ALLOW / DENY / CANNOT_TELL), safety rules, and signed receipts are computed by Longtail Check — not CoinGecko fields or financial advice.</b></p>
 <div class=row>
 <button onclick="preset('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',100)">BONK · $100</button>
 <button onclick="preset('EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm',5000)">WIF · $5,000</button>
@@ -236,6 +263,8 @@ It never authorizes spend. <b>The verdict and rules are ours, computed from Coin
 <input id=mint placeholder="Solana token mint address">
 <div class=row><input id=amount type=number value=100 min=0 style="width:140px" aria-label="intended buy USD">
 <button onclick="run()">Run check</button><span class=sub>intended buy (USD)</span></div>
+<h3>Autonomous Scout Feed <span class=sub>(agent sweeps newest Solana pools on its own; verdicts below, no buys)</span></h3>
+<div id=feed><p class=sub>Loading scout feed…</p></div>
 <div id=out></div>
 <footer>On-chain data powered by <a href="https://www.geckoterminal.com">GeckoTerminal</a> · Price data powered by <a href="https://www.coingecko.com/en/api">CoinGecko API</a>.
 Agent API: <code>GET /api/check?mint=…&amp;amount_usd=…</code> · MCP: <code>POST /mcp</code> tool <code>check_token</code> ·
@@ -261,8 +290,35 @@ async function scan(){ $('out').innerHTML='<p class=sub>Agent scanning newest So
  const r=await fetch('api/scan?n=5&amount_usd='+$('amount').value); const d=await r.json();
  const rows=d.results.map(x=>'<tr><td>'+(x.symbol||'?')+'</td><td class='+x.verdict+'>'+x.verdict.replace('_',' ')+'</td><td class=sub>'+(x.failed||[]).join(', ')+'</td></tr>').join('');
  $('out').innerHTML='<div class=verdict>Agent scan</div><p class=sub>'+JSON.stringify(d.counts)+' · '+d.scanned_at+' · each verdict backed by a signed receipt via /api/check</p><table><tr><th>token</th><th>verdict</th><th>non-pass checks</th></tr>'+rows+'</table>'; }
+async function loadFeed(){ try{ const d=await (await fetch('api/feed')).json();
+ $('feed').innerHTML = d.feed.length ? '<table><tr><th>time</th><th>token</th><th>verdict</th><th>receipt</th></tr>'+d.feed.slice(0,8).map(x=>'<tr><td class=sub>'+x.at.slice(11,19)+'Z</td><td>'+(x.symbol||x.mint.slice(0,8))+'</td><td class='+x.verdict+'>'+x.verdict.replace('_',' ')+'</td><td class=sub>'+x.receipt_id.slice(0,12)+'…</td></tr>').join('')+'</table>' : '<p class=sub>Scout sweep in progress…</p>';
+ }catch(e){ $('feed').innerHTML='<p class=sub>Feed unavailable.</p>'; } }
+loadFeed(); setInterval(loadFeed, 60000);
 preset('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',100);
 </script></body></html>`;
+
+// Autonomous scout: periodically sweeps newest pools, logs signed-receipt verdicts.
+const feed = [];
+let scanning = false;
+async function scoutOnce() {
+  if (scanning) return; scanning = true;
+  try {
+    const d = await fetchJson(`${GT}${CG_KEY ? '/onchain' : ''}/networks/solana/new_pools?page=1`);
+    const mints = (d.data || []).slice(0, 3).map(p => (p.relationships?.base_token?.data?.id || '').replace(/^solana_/, '')).filter(Boolean);
+    for (const m of mints) {
+      try {
+        const r = await checkToken(m, 100);
+        feed.unshift({ at: r.observed_at, mint: m, symbol: r.token?.symbol ?? null, verdict: r.verdict, receipt_id: r.receipt_id });
+      } catch { /* next pool */ }
+    }
+    feed.splice(25);
+  } catch { /* upstream rate limit; next sweep */ }
+  scanning = false;
+}
+if (process.env.SCOUT !== 'off' && import.meta.url === `file://${process.argv[1]}`) {
+  setTimeout(scoutOnce, 3000);
+  setInterval(scoutOnce, Number(process.env.SCOUT_INTERVAL_MS || 30 * 60 * 1000)).unref?.();
+}
 
 const send = (res, code, type, body) => { res.writeHead(code, { 'Content-Type': type, 'Access-Control-Allow-Origin': '*' }); res.end(body); };
 
@@ -273,6 +329,7 @@ if (import.meta.url === `file://${process.argv[1]}`) http.createServer(async (re
     if (u.pathname === '/') return send(res, 200, 'text/html', HTML);
     if (u.pathname === '/llms.txt') return send(res, 200, 'text/plain',
       `# Long-Tail Pre-Trade Check for Agents\nBefore buying a long-tail Solana token, GET /api/check?mint=<mint>&amount_usd=<usd>.\nVerdict ALLOW, DENY, or CANNOT_TELL, with per-check evidence and an Ed25519-signed receipt.\nDENY or CANNOT_TELL means do not auto-buy. This check never authorizes spend.\nMCP: POST /mcp, tool check_token {mint, amount_usd}. Data by CoinGecko (onchain via GeckoTerminal).\n`);
+    if (u.pathname === '/api/feed') return send(res, 200, 'application/json', JSON.stringify({ schema: 'twzrd.longtail-feed.v1', feed, attribution: 'On-chain data powered by GeckoTerminal; price data powered by CoinGecko API', authorizes_spend: false }, null, 2));
     if (u.pathname === '/api/pubkey') return send(res, 200, 'text/plain', PUBKEY_PEM);
     if (u.pathname === '/api/check') {
       const r = await checkToken(u.searchParams.get('mint'), u.searchParams.get('amount_usd'));
@@ -282,7 +339,7 @@ if (import.meta.url === `file://${process.argv[1]}`) http.createServer(async (re
       // Autonomous agent sweep: check the newest Solana pools and log a verdict per token.
       const n = Math.min(8, Math.max(1, Number(u.searchParams.get('n') || 5)));
       const amount = u.searchParams.get('amount_usd') || 100;
-      const d = await fetchJson(`${GT}/networks/solana/new_pools?page=1`);
+      const d = await fetchJson(`${GT}${CG_KEY ? '/onchain' : ''}/networks/solana/new_pools?page=1`);
       const mints = (d.data || []).slice(0, n).map(p => (p.relationships?.base_token?.data?.id || '').replace(/^solana_/, '')).filter(Boolean);
       const results = [];
       for (const m of mints) {
@@ -293,7 +350,7 @@ if (import.meta.url === `file://${process.argv[1]}`) http.createServer(async (re
       return send(res, 200, 'application/json', JSON.stringify({ schema: 'twzrd.longtail-scan.v1', scanned_at: new Date().toISOString(), amount_usd: Number(amount), counts, results, attribution: 'Data by CoinGecko (onchain via GeckoTerminal)', authorizes_spend: false }, null, 2));
     }
     if (u.pathname === '/api/new-pool-mint') {
-      const d = await fetchJson(`${GT}/networks/solana/new_pools?page=1`);
+      const d = await fetchJson(`${GT}${CG_KEY ? '/onchain' : ''}/networks/solana/new_pools?page=1`);
       const id = d.data?.[0]?.relationships?.base_token?.data?.id || '';
       return send(res, 200, 'application/json', JSON.stringify({ mint: id.replace(/^solana_/, '') }));
     }

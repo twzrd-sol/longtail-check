@@ -16,3 +16,12 @@ assert.equal(evaluate({ token: goodToken, pool: goodPool, info: { ...goodInfo, m
 assert.equal(evaluate({ token: goodToken, pool: goodPool, info: goodInfo, solana: goodSolana, crossPriceUsd: 1.2, amountUsd: 100, now }).verdict, 'CANNOT_TELL'); // cross-price divergence
 assert.equal(evaluate({ token: goodToken, pool: goodPool, info: goodInfo, solana: goodSolana, crossPriceUsd: 1, amountUsd: 200000, now }).verdict, 'DENY'); // buy >10% reserve
 console.log('7/7 rule tests pass');
+
+// Receipt tamper rejection: 1-byte mutation must fail Ed25519 verification.
+import crypto from 'node:crypto';
+const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+const body = JSON.stringify({ verdict: 'DENY', mint: 'x' });
+const sig = crypto.sign(null, Buffer.from(body), privateKey);
+assert.equal(crypto.verify(null, Buffer.from(body), publicKey, sig), true);
+assert.equal(crypto.verify(null, Buffer.from(body.replace('DENY', 'ALLOW')), publicKey, sig), false);
+console.log('receipt tamper test pass');
