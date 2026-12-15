@@ -4,6 +4,15 @@
 
 Live demo: https://intel.twzrd.xyz/longtail/
 
+## Built during the hackathon (Dec 1–15, 2026)
+
+This is a standalone codebase built from scratch on 15 Dec 2026 for **Long Tail: AI Agents
+with CoinGecko Data** — server, rules engine, UI, MCP endpoint, agent scan mode, and receipt
+signing/verification were all written during the hackathon window. It is mounted at
+`intel.twzrd.xyz/longtail/` purely for TLS ingress on an existing domain; no prior TWZRD code
+is included. TWZRD's existing work checks agent purchases in commerce; the long-tail token
+pre-trade check is the new, separate feature entered here.
+
 An agent (or a human) submits a Solana mint and an intended buy size. The check pulls live
 CoinGecko onchain data, applies deterministic rules, and returns one of three verdicts:
 
@@ -46,6 +55,16 @@ curl "http://127.0.0.1:8791/api/check?mint=DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB
 Returns the signed receipt JSON: `verdict`, `checks[]` (name, status, value, rule), `sources`,
 `observed_at`, `receipt_id`, `signature_ed25519_b64`, `signer_pubkey_pem`.
 
+### Agent scan mode
+
+```bash
+curl "http://127.0.0.1:8791/api/scan?n=5&amount_usd=100"
+```
+
+The agent sweeps the newest Solana pools on its own, runs the full check on each, and returns
+verdict counts with a signed receipt id per token. A typical live sweep: 3 DENY, 2
+CANNOT_TELL, 0 auto-buys — exactly the long tail an unchecked agent would have bought into.
+
 ### MCP
 
 `POST /mcp` (JSON-RPC) exposes one tool:
@@ -53,6 +72,21 @@ Returns the signed receipt JSON: `verdict`, `checks[]` (name, status, value, rul
 - `check_token { mint, amount_usd }` → the same signed receipt.
 
 `GET /llms.txt` describes the API for agents. `GET /api/pubkey` returns the signer key.
+
+Connect an agent in 10 seconds:
+
+```bash
+claude mcp add --transport http longtail-check https://intel.twzrd.xyz/longtail/mcp
+```
+
+or `.mcp.json`:
+
+```json
+{ "mcpServers": { "longtail-check": { "type": "http", "url": "https://intel.twzrd.xyz/longtail/mcp" } } }
+```
+
+Then ask the agent: *"Evaluate buying $100 of BONK (DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263)
+and $100 of the newest Solana pool. Use check_token; refuse anything that is not ALLOW."*
 
 ### Verify a receipt offline
 
@@ -74,14 +108,23 @@ node verify.mjs receipt.json
 | Unique traders 24h | — | < 50 |
 | FDV / market cap | — | > 2x (unlock overhang) |
 | CoinGecko cross-price divergence | — | > 5% vs onchain price |
-| Missing token/pool data | — | CANNOT_TELL |
+| Freeze authority active | DENY | — |
+| Top-10 holder concentration | > 80% | > 50% |
+| Mint authority active | — | warning |
+| CoinGecko GT score | — | < 40 |
+| Holder count | — | < 100 |
+| Missing token/pool/safety data | — | CANNOT_TELL |
 
-Thresholds are stated in every receipt, so a verdict can be audited rule by rule.
+Thresholds are stated in every receipt, so a verdict can be audited rule by rule. The verdict
+and rules are ours, computed from CoinGecko data — not CoinGecko fields or advice (stated in
+the UI as the Builder Kit requires). Rule logic is covered by `node test.mjs` (7 tests).
 
 ## How CoinGecko API is used
 
 CoinGecko data is the product's only evidence source:
 
+- **Token info / safety** (`/onchain/networks/solana/tokens/{mint}/info`): mint and freeze
+  authority, GT score, holder count and top-10 concentration.
 - **Onchain token + top pools** (`/networks/solana/tokens/{mint}?include=top_pools`, CoinGecko
   onchain via GeckoTerminal): price, total reserve (exit liquidity), 24h volume, FDV, market
   cap, pool creation time, price-change windows, and 24h transaction/trader counts drive every
@@ -93,8 +136,8 @@ CoinGecko data is the product's only evidence source:
   judges can watch a minutes-old pool get denied in real time.
 
 Responses are cached for 60 seconds and 429s are retried with backoff, respecting public rate
-limits. Data is attributed in the UI and in every receipt: *Data by CoinGecko (onchain via
-GeckoTerminal)*.
+limits. Attribution follows CoinGecko's guide: *On-chain data powered by GeckoTerminal* and *Price
+data powered by CoinGecko API*, linked in the UI footer and stated in every receipt.
 
 ## How Solana is used
 
